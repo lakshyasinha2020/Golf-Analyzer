@@ -392,22 +392,128 @@ const SwingGradeEngine = (() => {
     return typeof value === "number" && Number.isFinite(value) ? value : null;
   }
 
-  function scoreBetween(value: number | null, min: number, max: number, soft = 18) {
-    if (value === null) return 62;
+  const METRIC_SMOOTH_KEYS = [
+    "shoulderTurn",
+    "hipTurn",
+    "headMovement",
+    "absHipSway",
+    "hipSway",
+    "gripYLift",
+    "gripXShift",
+    "handTravel",
+    "armHeight",
+    "spineTilt",
+    "leadArmAngle",
+    "leadArmBend",
+    "balanceCenter",
+    "shoulderHipSeparation",
+    "kneeFlex",
+  ];
+
+  function missingScore(confidence: number | null, strict = false) {
+    if (confidence !== null && confidence > 0.38) return strict ? 50 : 54;
+    if (confidence !== null && confidence > 0.22) return strict ? 44 : 48;
+    return strict ? 36 : 40;
+  }
+
+  function phaseMetric(frames: SwingFrame[], index: number, key: string, radius = 1) {
+    const values: number[] = [];
+    const weights: number[] = [];
+    for (let offset = -radius; offset <= radius; offset += 1) {
+      const sampleIndex = index + offset;
+      if (sampleIndex < 0 || sampleIndex >= frames.length) continue;
+      const value = metric(frames[sampleIndex], key);
+      const confidenceValue = metric(frames[sampleIndex], "confidence") ?? 0.2;
+      if (value !== null) {
+        values.push(value);
+        weights.push(0.35 + confidenceValue * 0.65 - Math.abs(offset) * 0.08);
+      }
+    }
+    if (!values.length) return null;
+    const totalWeight = weights.reduce((sum, weight) => sum + weight, 0);
+    return values.reduce((sum, value, itemIndex) => sum + value * weights[itemIndex], 0) / totalWeight;
+  }
+
+  function smoothFrameMetrics(frames: SwingFrame[]) {
+    if (frames.length < 3) return frames;
+    const radius = 2;
+    return frames.map((frame, index) => {
+      const smoothed: Record<string, number | null> = { ...(frame.metrics ?? {}) };
+      for (const key of METRIC_SMOOTH_KEYS) {
+        const values: number[] = [];
+        const weights: number[] = [];
+        for (let offset = -radius; offset <= radius; offset += 1) {
+          const sample = frames[index + offset];
+          const value = sample?.metrics?.[key];
+          const conf = sample?.metrics?.confidence;
+          if (typeof value === "number" && Number.isFinite(value)) {
+            const weight = typeof conf === "number" ? 0.4 + conf * 0.6 : 0.7;
+            values.push(value);
+            weights.push(weight);
+          }
+        }
+        if (values.length) {
+          const totalWeight = weights.reduce((sum, weight) => sum + weight, 0);
+          smoothed[key] = values.reduce((sum, value, itemIndex) => sum + value * weights[itemIndex], 0) / totalWeight;
+        }
+      }
+      return { ...frame, metrics: smoothed };
+    });
+  }
+
+  function enrichWithDerivedMetrics(frames: SwingFrame[]) {
+    return frames.map((frame, index) => {
+      const previous = frames[index - 1];
+      const next = frames[index + 1];
+      const dtPrev = previous ? Math.max(frame.time - previous.time, 0.016) : null;
+      const dtNext = next ? Math.max(next.time - frame.time, 0.016) : null;
+      const gripSpeedPrev =
+        previous && dtPrev
+          ? Math.abs((metric(frame, "handTravel") ?? 0) - (metric(previous, "handTravel") ?? 0)) / dtPrev
+          : null;
+      const gripSpeedNext =
+        next && dtNext ? Math.abs((metric(next, "handTravel") ?? 0) - (metric(frame, "handTravel") ?? 0)) / dtNext : null;
+      const shoulderRatePrev =
+        previous && dtPrev
+          ? Math.abs((metric(frame, "shoulderTurn") ?? 0) - (metric(previous, "shoulderTurn") ?? 0)) / dtPrev
+          : null;
+      const shoulderRateNext =
+        next && dtNext
+          ? Math.abs((metric(next, "shoulderTurn") ?? 0) - (metric(frame, "shoulderTurn") ?? 0)) / dtNext
+          : null;
+      const hipRatePrev =
+        previous && dtPrev ? Math.abs((metric(frame, "hipTurn") ?? 0) - (metric(previous, "hipTurn") ?? 0)) / dtPrev : null;
+      const hipRateNext =
+        next && dtNext ? Math.abs((metric(next, "hipTurn") ?? 0) - (metric(frame, "hipTurn") ?? 0)) / dtNext : null;
+
+      return {
+        ...frame,
+        metrics: {
+          ...frame.metrics,
+          gripSpeed: avg([gripSpeedPrev, gripSpeedNext]),
+          shoulderTurnRate: avg([shoulderRatePrev, shoulderRateNext]),
+          hipTurnRate: avg([hipRatePrev, hipRateNext]),
+        },
+      };
+    });
+  }
+
+  function scoreBetween(value: number | null, min: number, max: number, soft = 18, confidence: number | null = null) {
+    if (value === null) return missingScore(confidence);
     if (value >= min && value <= max) return 100;
     const gap = value < min ? min - value : value - max;
     return clamp(100 - (gap / soft) * 100);
   }
 
-  function scoreLess(value: number | null, idealMax: number, failAt: number) {
-    if (value === null) return 62;
+  function scoreLess(value: number | null, idealMax: number, failAt: number, confidence: number | null = null) {
+    if (value === null) return missingScore(confidence, true);
     if (value <= idealMax) return 100;
     if (value >= failAt) return 0;
     return clamp(100 - ((value - idealMax) / (failAt - idealMax)) * 100);
   }
 
-  function scoreGreater(value: number | null, idealMin: number, zeroAt: number) {
-    if (value === null) return 62;
+  function scoreGreater(value: number | null, idealMin: number, zeroAt: number, confidence: number | null = null) {
+    if (value === null) return missingScore(confidence, true);
     if (value >= idealMin) return 100;
     if (value <= zeroAt) return 0;
     return clamp(((value - zeroAt) / (idealMin - zeroAt)) * 100);
@@ -505,7 +611,9 @@ const SwingGradeEngine = (() => {
     const trailKnee = trail === "left" ? leftKnee : rightKnee;
     const trailAnkle = trail === "left" ? leftAnkle : rightAnkle;
     const leadArmAngle = jointAngle(leadShoulder, leadElbow, leadWrist);
-    const trailArmAngle = jointAngle(trailHip, trailKnee, trailAnkle);
+    const trailShoulder = trail === "left" ? leftShoulder : rightShoulder;
+    const trailElbow = trail === "left" ? leftElbow : rightElbow;
+    const trailArmAngle = jointAngle(trailShoulder, trailElbow, trailWrist);
     const leadKneeAngle = jointAngle(leadHip, leadKnee, leadAnkle);
     const trailKneeAngle = jointAngle(trailHip, trailKnee, trailAnkle);
     const kneeFlex = avg([leadKneeAngle !== null ? 180 - leadKneeAngle : null, trailKneeAngle !== null ? 180 - trailKneeAngle : null]);
@@ -563,7 +671,8 @@ const SwingGradeEngine = (() => {
     const initial = enrichFramesWithSetup(frames, firstVisiblePose, handedness);
     const range = detectActiveSwingRange(initial);
     const setupPose = initial[range.setup]?.pose && confidence(initial[range.setup].pose) > 0.22 ? initial[range.setup].pose : firstVisiblePose;
-    return enrichFramesWithSetup(frames, setupPose, handedness);
+    const enriched = enrichFramesWithSetup(frames, setupPose, handedness);
+    return enrichWithDerivedMetrics(smoothFrameMetrics(enriched));
   }
 
   function fallbackIndex(total: number, ratio: number) {
@@ -756,13 +865,37 @@ const SwingGradeEngine = (() => {
       const spineLoss = Math.abs((metric(frame, "spineTilt") ?? 0) - (metric(frames[setup], "spineTilt") ?? 0));
       const timingPenalty = Math.abs(index - expectedImpact) / Math.max(finish - top, 1);
       const speed = activityScore(frame, frames[index - 1]);
+      const gripSpeed = metric(frame, "gripSpeed") ?? 0;
       const bottomBonus = Math.max(0, 0.2 - lift) * 0.18;
-      const score = handTravel * 0.58 + lift * 1.05 + gripX * 0.18 + spineLoss * 0.005 + timingPenalty * 0.42 - speed * 0.08 - bottomBonus;
+      const score =
+        handTravel * 0.52 +
+        lift * 0.95 +
+        gripX * 0.16 +
+        spineLoss * 0.005 +
+        timingPenalty * 0.38 -
+        speed * 0.06 -
+        gripSpeed * 0.14 -
+        bottomBonus;
       if (score < impactScore) {
         impactScore = score;
         impact = index;
       }
     }
+
+    const impactSpeedStart = Math.max(top + 1, impact - 2);
+    const impactSpeedEnd = Math.min(finish - 1, impact + 2);
+    let speedPeak = impact;
+    let speedPeakValue = metric(frames[impact], "gripSpeed") ?? 0;
+    for (let index = impactSpeedStart; index <= impactSpeedEnd; index += 1) {
+      const gripSpeed = metric(frames[index], "gripSpeed") ?? 0;
+      const confidenceValue = metric(frames[index], "confidence") ?? 0;
+      if (confidenceValue < 0.2) continue;
+      if (gripSpeed > speedPeakValue) {
+        speedPeakValue = gripSpeed;
+        speedPeak = index;
+      }
+    }
+    if (speedPeakValue > 0.08 && speedPeak > top) impact = speedPeak;
 
     if (impact <= top) impact = Math.min(finish - 1, top + Math.max(2, Math.round((finish - top) * 0.32)));
 
@@ -971,25 +1104,51 @@ const SwingGradeEngine = (() => {
     return { positives: positives.slice(0, 3), issues: issues.slice(0, 3), suggestion };
   }
 
-  function computeScores(frames: SwingFrame[], phaseIndexes: Record<string, number>) {
-    const setup = frames[phaseIndexes.setup];
-    const takeaway = frames[phaseIndexes.takeaway];
-    const backswing = frames[phaseIndexes.backswing];
-    const top = frames[phaseIndexes.top];
-    const downswing = frames[phaseIndexes.downswing];
-    const impact = frames[phaseIndexes.impact];
-    const finish = frames[phaseIndexes.finish];
-    const follow = frames[phaseIndexes.follow];
+  function computeScores(
+    frames: SwingFrame[],
+    phaseIndexes: Record<string, number>,
+    viewAngle: "face-on" | "down-the-line" = "face-on",
+  ) {
+    const faceOn = viewAngle === "face-on";
+    const pm = (index: number, key: string) => phaseMetric(frames, index, key);
+    const setupIndex = phaseIndexes.setup;
+    const takeawayIndex = phaseIndexes.takeaway;
+    const backswingIndex = phaseIndexes.backswing;
+    const topIndex = phaseIndexes.top;
+    const downswingIndex = phaseIndexes.downswing;
+    const impactIndex = phaseIndexes.impact;
+    const finishIndex = phaseIndexes.finish;
+    const followIndex = phaseIndexes.follow;
+
+    const setup = frames[setupIndex];
+    const takeaway = frames[takeawayIndex];
+    const backswing = frames[backswingIndex];
+    const top = frames[topIndex];
+    const downswing = frames[downswingIndex];
+    const impact = frames[impactIndex];
+    const finish = frames[finishIndex];
+    const follow = frames[followIndex];
+
+    const setupConf = pm(setupIndex, "confidence");
+    const takeawayConf = pm(takeawayIndex, "confidence");
+    const backswingConf = pm(backswingIndex, "confidence");
+    const topConf = pm(topIndex, "confidence");
+    const downswingConf = pm(downswingIndex, "confidence");
+    const impactConf = pm(impactIndex, "confidence");
+    const finishConf = pm(finishIndex, "confidence");
+    const followConf = pm(followIndex, "confidence");
 
     const backTime = Math.max((top?.time ?? 0) - (setup?.time ?? 0), 0.01);
     const downTime = Math.max((impact?.time ?? 0) - (top?.time ?? 0), 0.01);
     const tempoRatio = backTime / downTime;
-    const hipUnwind = Math.abs((metric(top, "hipTurn") ?? 0) - (metric(downswing, "hipTurn") ?? 0));
-    const shoulderUnwind = Math.abs((metric(top, "shoulderTurn") ?? 0) - (metric(downswing, "shoulderTurn") ?? 0));
+    const hipUnwind = Math.abs((pm(topIndex, "hipTurn") ?? 0) - (pm(downswingIndex, "hipTurn") ?? 0));
+    const shoulderUnwind = Math.abs((pm(topIndex, "shoulderTurn") ?? 0) - (pm(downswingIndex, "shoulderTurn") ?? 0));
+    const pathShift = Math.abs((pm(downswingIndex, "gripXShift") ?? 0) - (pm(takeawayIndex, "gripXShift") ?? 0));
     const sequenceScore = weighted([
-      [scoreGreater(hipUnwind - shoulderUnwind * 0.35, 2, -5), 0.45],
-      [scoreLess(metric(downswing, "headMovement"), 0.3, 0.55), 0.25],
-      [scoreLess(Math.abs((metric(downswing, "gripXShift") ?? 0) - (metric(takeaway, "gripXShift") ?? 0)), 0.42, 0.95), 0.3],
+      [scoreGreater(hipUnwind - shoulderUnwind * 0.35, 2, -5, downswingConf), faceOn ? 0.42 : 0.38],
+      [scoreLess(pm(downswingIndex, "headMovement"), 0.3, 0.55, downswingConf), faceOn ? 0.3 : 0.24],
+      [scoreLess(pathShift, faceOn ? 0.52 : 0.38, faceOn ? 1.05 : 0.82, downswingConf), faceOn ? 0.14 : 0.28],
+      [scoreGreater(pm(downswingIndex, "hipTurnRate") ?? 0, 18, 4, downswingConf), faceOn ? 0.14 : 0.1],
     ]);
 
     const categoryScores = [
@@ -997,111 +1156,130 @@ const SwingGradeEngine = (() => {
         id: "setup",
         label: "Setup posture",
         score: weighted([
-          [scoreBetween(metric(setup, "spineTilt"), 8, 30, 18), 0.38],
-          [scoreBetween(metric(setup, "kneeFlex"), 8, 30, 18), 0.28],
-          [scoreLess(metric(setup, "balanceCenter"), 0.3, 0.66), 0.22],
-          [scoreGreater(metric(setup, "confidence"), 0.42, 0.14), 0.12],
+          [scoreBetween(pm(setupIndex, "spineTilt"), 8, 30, 18, setupConf), faceOn ? 0.34 : 0.44],
+          [scoreBetween(pm(setupIndex, "kneeFlex"), 8, 30, 18, setupConf), 0.28],
+          [scoreLess(pm(setupIndex, "balanceCenter"), 0.3, 0.66, setupConf), faceOn ? 0.28 : 0.18],
+          [scoreGreater(pm(setupIndex, "confidence"), 0.42, 0.14, setupConf), 0.1],
         ]),
         note: "Hinge, knee flex, stance balance, and landmark confidence.",
-        reason: `Spine tilt ${fmtDegrees(metric(setup, "spineTilt"))}, knee flex ${fmtDegrees(metric(setup, "kneeFlex"))}, balance proxy ${fmtRatio(metric(setup, "balanceCenter"))}.`,
+        reason: `Spine tilt ${fmtDegrees(pm(setupIndex, "spineTilt"))}, knee flex ${fmtDegrees(pm(setupIndex, "kneeFlex"))}, balance proxy ${fmtRatio(pm(setupIndex, "balanceCenter"))}.`,
       },
       {
         id: "takeaway",
         label: "Takeaway path",
         score: weighted([
-          [scoreLess(metric(takeaway, "headMovement"), 0.13, 0.34), 0.28],
-          [scoreLess(metric(takeaway, "absHipSway"), 0.14, 0.35), 0.32],
-          [scoreBetween(metric(takeaway, "handTravel"), 0.12, 0.85, 0.5), 0.24],
-          [scoreLess(metric(takeaway, "leadArmBend"), 24, 58), 0.16],
+          [scoreLess(pm(takeawayIndex, "headMovement"), 0.13, 0.34, takeawayConf), faceOn ? 0.32 : 0.22],
+          [scoreLess(pm(takeawayIndex, "absHipSway"), 0.14, 0.35, takeawayConf), faceOn ? 0.34 : 0.24],
+          [scoreBetween(pm(takeawayIndex, "handTravel"), 0.12, 0.85, 0.5, takeawayConf), 0.24],
+          [scoreLess(pm(takeawayIndex, "leadArmBend"), 24, 58, takeawayConf), faceOn ? 0.1 : 0.18],
         ]),
         note: "Early width, centered turn, and quiet head.",
-        reason: `Head moved ${fmtRatio(metric(takeaway, "headMovement"), " torso")} and hip sway was ${fmtRatio(metric(takeaway, "absHipSway"), " torso")}.`,
+        reason: `Head moved ${fmtRatio(pm(takeawayIndex, "headMovement"), " torso")} and hip sway was ${fmtRatio(pm(takeawayIndex, "absHipSway"), " torso")}.`,
       },
       {
         id: "backswing",
         label: "Backswing position",
         score: weighted([
-          [scoreGreater((metric(backswing, "shoulderTurn") ?? 0) - (metric(backswing, "hipTurn") ?? 0), 4, -7), 0.3],
-          [scoreGreater(metric(backswing, "leadArmAngle"), 152, 128), 0.25],
-          [scoreLess(metric(backswing, "headMovement"), 0.26, 0.5), 0.2],
-          [scoreLess(metric(backswing, "absHipSway"), 0.24, 0.48), 0.25],
+          [scoreGreater((pm(backswingIndex, "shoulderTurn") ?? 0) - (pm(backswingIndex, "hipTurn") ?? 0), 4, -7, backswingConf), 0.3],
+          [scoreGreater(pm(backswingIndex, "leadArmAngle"), 152, 128, backswingConf), 0.25],
+          [scoreLess(pm(backswingIndex, "headMovement"), 0.26, 0.5, backswingConf), faceOn ? 0.24 : 0.16],
+          [scoreLess(pm(backswingIndex, "absHipSway"), 0.24, 0.48, backswingConf), faceOn ? 0.21 : 0.14],
         ]),
         note: "Coil, lead-arm width, and sway control.",
-        reason: `Shoulder/hip separation was ${fmtDegrees((metric(backswing, "shoulderTurn") ?? 0) - (metric(backswing, "hipTurn") ?? 0))}; lead arm angle ${fmtDegrees(metric(backswing, "leadArmAngle"))}.`,
+        reason: `Shoulder/hip separation was ${fmtDegrees((pm(backswingIndex, "shoulderTurn") ?? 0) - (pm(backswingIndex, "hipTurn") ?? 0))}; lead arm angle ${fmtDegrees(pm(backswingIndex, "leadArmAngle"))}.`,
       },
       {
         id: "top",
         label: "Top position",
         score: weighted([
-          [scoreGreater(metric(top, "armHeight"), 0.24, -0.08), 0.24],
-          [scoreGreater(metric(top, "leadArmAngle"), 152, 128), 0.28],
-          [scoreBetween(metric(top, "shoulderHipSeparation"), 4, 42, 28), 0.22],
-          [scoreLess(metric(top, "absHipSway"), 0.24, 0.5), 0.26],
+          [scoreGreater(pm(topIndex, "armHeight"), 0.24, -0.08, topConf), 0.24],
+          [scoreGreater(pm(topIndex, "leadArmAngle"), 152, 128, topConf), 0.28],
+          [scoreBetween(pm(topIndex, "shoulderHipSeparation"), 4, 42, 28, topConf), 0.22],
+          [scoreLess(pm(topIndex, "absHipSway"), 0.24, 0.5, topConf), faceOn ? 0.26 : 0.18],
         ]),
         note: "Top checkpoint, extension, and centered coil.",
-        reason: `Hands reached ${fmtRatio(metric(top, "armHeight"), " torso")} above shoulder center; top sway was ${fmtRatio(metric(top, "absHipSway"), " torso")}.`,
+        reason: `Hands reached ${fmtRatio(pm(topIndex, "armHeight"), " torso")} above shoulder center; top sway was ${fmtRatio(pm(topIndex, "absHipSway"), " torso")}.`,
       },
       {
         id: "sequence",
         label: "Downswing sequencing",
         score: sequenceScore,
         note: "Hip/shoulder unwind order, head control, and path proxy.",
-        reason: `Hip unwind proxy ${fmtDegrees(hipUnwind)}, shoulder unwind proxy ${fmtDegrees(shoulderUnwind)}, downswing head move ${fmtRatio(metric(downswing, "headMovement"), " torso")}.`,
+        reason: `Hip unwind proxy ${fmtDegrees(hipUnwind)}, shoulder unwind proxy ${fmtDegrees(shoulderUnwind)}, downswing head move ${fmtRatio(pm(downswingIndex, "headMovement"), " torso")}.`,
       },
       {
         id: "impact",
         label: "Impact position",
         score: weighted([
-          [scoreLess(Math.abs((metric(impact, "spineTilt") ?? 0) - (metric(setup, "spineTilt") ?? 0)), 8, 24), 0.34],
-          [scoreLess(metric(impact, "headMovement"), 0.3, 0.55), 0.24],
-          [scoreLess(metric(impact, "handTravel"), 0.5, 0.95), 0.2],
-          [scoreLess(metric(impact, "balanceCenter"), 0.42, 0.76), 0.22],
+          [
+            scoreLess(Math.abs((pm(impactIndex, "spineTilt") ?? 0) - (pm(setupIndex, "spineTilt") ?? 0)), 8, 24, impactConf),
+            faceOn ? 0.28 : 0.4,
+          ],
+          [scoreLess(pm(impactIndex, "headMovement"), 0.3, 0.55, impactConf), faceOn ? 0.28 : 0.2],
+          [scoreLess(pm(impactIndex, "handTravel"), 0.5, 0.95, impactConf), 0.2],
+          [scoreLess(pm(impactIndex, "balanceCenter"), 0.42, 0.76, impactConf), faceOn ? 0.24 : 0.14],
         ]),
         note: "Return to posture, strike-zone delivery, and balance.",
-        reason: `Head moved ${fmtRatio(metric(impact, "headMovement"), " torso")} and spine angle changed ${fmtDegrees(Math.abs((metric(impact, "spineTilt") ?? 0) - (metric(setup, "spineTilt") ?? 0)))} from setup.`,
+        reason: `Head moved ${fmtRatio(pm(impactIndex, "headMovement"), " torso")} and spine angle changed ${fmtDegrees(Math.abs((pm(impactIndex, "spineTilt") ?? 0) - (pm(setupIndex, "spineTilt") ?? 0)))} from setup.`,
       },
       {
         id: "finish",
         label: "Balance and finish",
         score: weighted([
-          [scoreLess(metric(finish, "balanceCenter"), 0.38, 0.74), 0.38],
-          [scoreLess(metric(finish, "headMovement"), 0.52, 0.86), 0.25],
-          [scoreGreater(metric(follow, "leadArmAngle"), 138, 112), 0.2],
-          [scoreGreater(metric(finish, "confidence"), 0.32, 0.1), 0.17],
+          [scoreLess(pm(finishIndex, "balanceCenter"), 0.38, 0.74, finishConf), faceOn ? 0.4 : 0.3],
+          [scoreLess(pm(finishIndex, "headMovement"), 0.52, 0.86, finishConf), faceOn ? 0.26 : 0.2],
+          [scoreGreater(pm(followIndex, "leadArmAngle"), 138, 112, followConf), 0.2],
+          [scoreGreater(pm(finishIndex, "confidence"), 0.32, 0.1, finishConf), 0.14],
         ]),
         note: "Release shape and ability to hold the finish.",
-        reason: `Finish balance proxy ${fmtRatio(metric(finish, "balanceCenter"))}; follow-through lead arm angle ${fmtDegrees(metric(follow, "leadArmAngle"))}.`,
+        reason: `Finish balance proxy ${fmtRatio(pm(finishIndex, "balanceCenter"))}; follow-through lead arm angle ${fmtDegrees(pm(followIndex, "leadArmAngle"))}.`,
       },
       {
         id: "tempo",
         label: "Tempo",
         score: weighted([
-          [scoreBetween(tempoRatio, 2.4, 3.5, 1.8), 0.72],
-          [scoreLess(Math.abs(backTime + downTime - ((finish?.time ?? 0) - (setup?.time ?? 0)) * 0.66), 1.4, 3.6), 0.28],
+          [scoreBetween(tempoRatio, 2.4, 3.5, 1.8, avg([setupConf, topConf, impactConf])), 0.72],
+          [scoreLess(Math.abs(backTime + downTime - ((finish?.time ?? 0) - (setup?.time ?? 0)) * 0.66), 1.4, 3.6, topConf), 0.28],
         ]),
         note: `Backswing to downswing ratio: ${round(tempoRatio, 2)}:1.`,
         reason: `Detected backswing ${round(backTime, 2)}s and downswing ${round(downTime, 2)}s, target is near 3:1.`,
       },
     ].map((item) => ({ ...item, score: Math.round(item.score) }));
 
+    const categoryWeights: Record<string, number> = {
+      setup: faceOn ? 1 : 1.12,
+      takeaway: faceOn ? 1.08 : 0.94,
+      backswing: 1,
+      top: 1,
+      sequence: faceOn ? 0.88 : 1.18,
+      impact: faceOn ? 1.02 : 1.12,
+      finish: faceOn ? 1.06 : 0.94,
+      tempo: 0.82,
+    };
+
+    const avgConfidence = avg(frames.map((frame) => metric(frame, "confidence"))) ?? 0.3;
+    const confidenceFactor = clamp(0.8 + avgConfidence * 0.24, 0.8, 1);
     const overall = Math.round(
-      weighted(categoryScores.map((score) => [score.score, score.id === "tempo" ? 0.8 : 1])),
+      weighted(categoryScores.map((score) => [score.score, categoryWeights[score.id] ?? 1])) * confidenceFactor,
     );
 
-    return { overall, categoryScores, tempoRatio, sequenceScore };
+    return { overall, categoryScores, tempoRatio, sequenceScore, avgConfidence, confidenceFactor };
   }
 
   function detectMistakes(frames: SwingFrame[], phaseIndexes: Record<string, number>, scores: ReturnType<typeof computeScores>) {
-    const setup = frames[phaseIndexes.setup];
-    const takeaway = frames[phaseIndexes.takeaway];
-    const backswing = frames[phaseIndexes.backswing];
-    const top = frames[phaseIndexes.top];
-    const downswing = frames[phaseIndexes.downswing];
-    const impact = frames[phaseIndexes.impact];
-    const follow = frames[phaseIndexes.follow];
-    const finish = frames[phaseIndexes.finish];
+    const pm = (index: number, key: string) => phaseMetric(frames, index, key);
+    const setupIndex = phaseIndexes.setup;
+    const takeawayIndex = phaseIndexes.takeaway;
+    const backswingIndex = phaseIndexes.backswing;
+    const topIndex = phaseIndexes.top;
+    const downswingIndex = phaseIndexes.downswing;
+    const impactIndex = phaseIndexes.impact;
+    const followIndex = phaseIndexes.follow;
+    const finishIndex = phaseIndexes.finish;
     const maxHead = Math.max(...frames.map((frame) => metric(frame, "headMovement") ?? 0));
-    const maxSwayToTop = Math.max(...frames.slice(phaseIndexes.setup, phaseIndexes.top + 1).map((frame) => metric(frame, "absHipSway") ?? 0));
+    const maxSwayToTop = Math.max(
+      ...frames.slice(setupIndex, topIndex + 1).map((frame) => metric(frame, "absHipSway") ?? 0),
+    );
     const mistakes: SwingMistake[] = [];
 
     const push = (mistake: SwingMistake, condition: boolean) => {
@@ -1113,7 +1291,7 @@ const SwingGradeEngine = (() => {
         id: "poor_posture",
         label: "Poor posture at setup",
         severity: "high",
-        evidence: `Setup spine tilt ${fmtDegrees(metric(setup, "spineTilt"))}, knee flex ${fmtDegrees(metric(setup, "kneeFlex"))}.`,
+        evidence: `Setup spine tilt ${fmtDegrees(pm(setupIndex, "spineTilt"))}, knee flex ${fmtDegrees(pm(setupIndex, "kneeFlex"))}.`,
         drillIds: ["wall_posture"],
       },
       scores.categoryScores.find((item) => item.id === "setup")!.score < 72,
@@ -1135,10 +1313,10 @@ const SwingGradeEngine = (() => {
         id: "under_rotation",
         label: "Under-rotation",
         severity: "medium",
-        evidence: `Top shoulder-turn proxy is ${fmtDegrees(metric(top, "shoulderTurn"))}.`,
+        evidence: `Top shoulder-turn proxy is ${fmtDegrees(pm(topIndex, "shoulderTurn"))}.`,
         drillIds: ["slow_tempo"],
       },
-      (metric(top, "shoulderTurn") ?? 99) < 14 && (metric(top, "armHeight") ?? 0) < 0.28,
+      (pm(topIndex, "shoulderTurn") ?? 99) < 14 && (pm(topIndex, "armHeight") ?? 0) < 0.28,
     );
 
     push(
@@ -1146,10 +1324,11 @@ const SwingGradeEngine = (() => {
         id: "over_rotation",
         label: "Over-rotation",
         severity: "medium",
-        evidence: `Top hip sway is ${fmtRatio(metric(top, "absHipSway"), " torso")} with a large shoulder-turn proxy.`,
+        evidence: `Top hip sway is ${fmtRatio(pm(topIndex, "absHipSway"), " torso")} with a large shoulder-turn proxy.`,
         drillIds: ["slow_tempo", "wall_posture"],
       },
-      (metric(top, "shoulderTurn") ?? 0) > 72 || ((metric(top, "absHipSway") ?? 0) > 0.42 && (metric(top, "handTravel") ?? 0) > 1.1),
+      (pm(topIndex, "shoulderTurn") ?? 0) > 72 ||
+        ((pm(topIndex, "absHipSway") ?? 0) > 0.42 && (pm(topIndex, "handTravel") ?? 0) > 1.1),
     );
 
     push(
@@ -1157,10 +1336,10 @@ const SwingGradeEngine = (() => {
         id: "early_extension",
         label: "Early extension",
         severity: "high",
-        evidence: `Spine tilt changes ${fmtDegrees(Math.abs((metric(impact, "spineTilt") ?? 0) - (metric(setup, "spineTilt") ?? 0)))} by impact.`,
+        evidence: `Spine tilt changes ${fmtDegrees(Math.abs((pm(impactIndex, "spineTilt") ?? 0) - (pm(setupIndex, "spineTilt") ?? 0)))} by impact.`,
         drillIds: ["wall_posture", "impact_bag"],
       },
-      Math.abs((metric(impact, "spineTilt") ?? 0) - (metric(setup, "spineTilt") ?? 0)) > 16,
+      Math.abs((pm(impactIndex, "spineTilt") ?? 0) - (pm(setupIndex, "spineTilt") ?? 0)) > 16,
     );
 
     push(
@@ -1179,10 +1358,10 @@ const SwingGradeEngine = (() => {
         id: "collapsed_lead_arm",
         label: "Collapsed lead arm",
         severity: "medium",
-        evidence: `Lead arm angle at the top is ${fmtDegrees(metric(top, "leadArmAngle"))}.`,
+        evidence: `Lead arm angle at the top is ${fmtDegrees(pm(topIndex, "leadArmAngle"))}.`,
         drillIds: ["towel_connection"],
       },
-      (metric(top, "leadArmAngle") ?? 180) < 148,
+      (pm(topIndex, "leadArmAngle") ?? 180) < 148,
     );
 
     push(
@@ -1190,10 +1369,10 @@ const SwingGradeEngine = (() => {
         id: "poor_weight_transfer",
         label: "Poor weight transfer",
         severity: "medium",
-        evidence: `Hip shift from top to finish is ${fmtRatio(Math.abs((metric(finish, "hipSway") ?? 0) - (metric(top, "hipSway") ?? 0)), " torso")}.`,
+        evidence: `Hip shift from top to finish is ${fmtRatio(Math.abs((pm(finishIndex, "hipSway") ?? 0) - (pm(topIndex, "hipSway") ?? 0)), " torso")}.`,
         drillIds: ["step_through"],
       },
-      Math.abs((metric(finish, "hipSway") ?? 0) - (metric(top, "hipSway") ?? 0)) < 0.09,
+      Math.abs((pm(finishIndex, "hipSway") ?? 0) - (pm(topIndex, "hipSway") ?? 0)) < 0.09,
     );
 
     push(
@@ -1201,10 +1380,11 @@ const SwingGradeEngine = (() => {
         id: "over_the_top",
         label: "Coming over the top",
         severity: "medium",
-        evidence: `Downswing path shift proxy is ${fmtRatio(Math.abs((metric(downswing, "gripXShift") ?? 0) - (metric(takeaway, "gripXShift") ?? 0)), " torso")}.`,
+        evidence: `Downswing path shift proxy is ${fmtRatio(Math.abs((pm(downswingIndex, "gripXShift") ?? 0) - (pm(takeawayIndex, "gripXShift") ?? 0)), " torso")}.`,
         drillIds: ["pump_sequence", "alignment_takeaway"],
       },
-      Math.abs((metric(downswing, "gripXShift") ?? 0) - (metric(takeaway, "gripXShift") ?? 0)) > 0.62 && scores.sequenceScore < 68,
+      Math.abs((pm(downswingIndex, "gripXShift") ?? 0) - (pm(takeawayIndex, "gripXShift") ?? 0)) > 0.62 &&
+        scores.sequenceScore < 68,
     );
 
     push(
@@ -1212,10 +1392,10 @@ const SwingGradeEngine = (() => {
         id: "chicken_wing",
         label: "Chicken wing after impact",
         severity: "medium",
-        evidence: `Lead arm angle in follow-through is ${fmtDegrees(metric(follow, "leadArmAngle"))}.`,
+        evidence: `Lead arm angle in follow-through is ${fmtDegrees(pm(followIndex, "leadArmAngle"))}.`,
         drillIds: ["towel_connection"],
       },
-      (metric(follow, "leadArmAngle") ?? 180) < 138,
+      (pm(followIndex, "leadArmAngle") ?? 180) < 138,
     );
 
     push(
@@ -1223,10 +1403,10 @@ const SwingGradeEngine = (() => {
         id: "loss_balance",
         label: "Loss of balance at finish",
         severity: "high",
-        evidence: `Finish balance proxy is ${fmtRatio(metric(finish, "balanceCenter"))}.`,
+        evidence: `Finish balance proxy is ${fmtRatio(pm(finishIndex, "balanceCenter"))}.`,
         drillIds: ["slow_tempo", "step_through"],
       },
-      (metric(finish, "balanceCenter") ?? 0) > 0.62 || scores.categoryScores.find((item) => item.id === "finish")!.score < 66,
+      (pm(finishIndex, "balanceCenter") ?? 0) > 0.62 || scores.categoryScores.find((item) => item.id === "finish")!.score < 66,
     );
 
     return mistakes.slice(0, 8);
@@ -1513,7 +1693,7 @@ const SwingGradeEngine = (() => {
     const enriched = enrichFrames(frames, handedness);
     const phaseIndexes = detectPhaseIndexes(enriched);
     const trimWindow = detectTrimWindow(enriched, phaseIndexes);
-    const scoreContext = computeScores(enriched, phaseIndexes);
+    const scoreContext = computeScores(enriched, phaseIndexes, viewAngle);
     const mistakes = detectMistakes(enriched, phaseIndexes, scoreContext);
     const phases = buildPhases(enriched, phaseIndexes, scoreContext);
     const drills = uniqueDrills(mistakes);
@@ -1521,7 +1701,9 @@ const SwingGradeEngine = (() => {
     const videoDuration = options.videoDuration ?? frames[frames.length - 1]?.time ?? 0;
     const quality = detectCaptureQuality(enriched, phases, viewAngle, videoDuration, trimWindow, options.analysisWindow);
     const modelNotes = [
-      "MoveNet keypoints are normalized by torso length so size differences do not dominate the comparison.",
+      "Pose keypoints are normalized by torso length and smoothed across frames for more stable scoring.",
+      "Category weights adapt to face-on vs down-the-line camera angle.",
+      "Overall score is adjusted down when average pose confidence is low.",
       "The pro reference is a phase-by-phase movement template, not a body-shape match.",
       "2D video can miss depth; face-on or down-the-line camera choice affects turn and path proxies.",
     ];
