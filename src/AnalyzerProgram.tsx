@@ -189,6 +189,52 @@ function normalizePoseForFrame(pose: any, width: number, height: number) {
   };
 }
 
+const POSE_SMOOTH_NAMES = [
+  "nose",
+  "left_shoulder",
+  "right_shoulder",
+  "left_elbow",
+  "right_elbow",
+  "left_wrist",
+  "right_wrist",
+  "left_hip",
+  "right_hip",
+  "left_knee",
+  "right_knee",
+  "left_ankle",
+  "right_ankle",
+];
+
+function smoothPosesAcrossFrames<T extends { pose: any }>(frames: T[]) {
+  if (frames.length < 3) return frames;
+  const alpha = 0.42;
+  const previous: Record<string, { x: number; y: number; score: number }> = {};
+
+  return frames.map((frame, index) => {
+    if (!frame.pose?.keypoints?.length) return frame;
+
+    const keypoints = frame.pose.keypoints.map((item: any) => {
+      const name = item.name || item.part;
+      if (!name || !POSE_SMOOTH_NAMES.includes(name)) return item;
+      if (!Number.isFinite(item.x) || !Number.isFinite(item.y)) return item;
+
+      const prev = previous[name];
+      if (!prev || index === 0) {
+        previous[name] = { x: item.x, y: item.y, score: item.score ?? 0.5 };
+        return item;
+      }
+
+      const x = prev.x * (1 - alpha) + item.x * alpha;
+      const y = prev.y * (1 - alpha) + item.y * alpha;
+      const score = Math.max(item.score ?? 0, prev.score * 0.92);
+      previous[name] = { x, y, score };
+      return { ...item, x, y, score };
+    });
+
+    return { ...frame, pose: { ...frame.pose, keypoints } };
+  });
+}
+
 function estimateFrameBrightness(ctx: CanvasRenderingContext2D, width: number, height: number) {
   const sampleSize = 64;
   const sampleCanvas = document.createElement("canvas");
@@ -915,7 +961,8 @@ function App() {
       ]).then(([tfModule, poseModule]) => [tfModule, poseModule] as const);
       await tf.setBackend("webgl");
       await tf.ready();
-      if (import.meta.env.VITE_POSE_MODEL === "movenet") {
+      const preferPoseNet = import.meta.env.VITE_POSE_MODEL === "posenet";
+      if (!preferPoseNet) {
         try {
           detectorRef.current = await poseDetection.createDetector(poseDetection.SupportedModels.MoveNet, {
             modelType: poseDetection.movenet.modelType.SINGLEPOSE_LIGHTNING,
@@ -1120,7 +1167,8 @@ function App() {
 
       const detector = await loadDetector();
       const duration = Math.max(1, analysisWindow.end - analysisWindow.start);
-      const sampleCount = Math.max(36, Math.min(96, Math.round(duration * 10)));
+      const sampleCount = Math.max(52, Math.min(132, Math.round(duration * 14)));
+      const usingMoveNet = import.meta.env.VITE_POSE_MODEL !== "posenet";
       const canvas = document.createElement("canvas");
       const ctx = canvas.getContext("2d");
       if (!ctx) throw new Error("Canvas context unavailable");
@@ -1138,8 +1186,8 @@ function App() {
         const time = analysisWindow.start + (duration * i) / Math.max(sampleCount - 1, 1);
         await seekVideo(video, time);
         ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-        // Each sample is a seeked frame, so stale MoveNet crop tracking can drift away from the golfer.
-        detector.reset?.();
+        // MoveNet crop tracking can drift on seeked frames; PoseNet does not need a reset.
+        if (usingMoveNet) detector.reset?.();
         const poses = await detector.estimatePoses(canvas, { maxPoses: 1, flipHorizontal: false });
         const pose = normalizePoseForFrame(poses?.[0] ?? null, canvas.width, canvas.height);
         frames.push({
@@ -1155,7 +1203,8 @@ function App() {
         if (i % 8 === 0) await new Promise((resolve) => window.requestAnimationFrame(resolve));
       }
 
-      const result = SwingGradeEngine.analyzeSwing(frames, { handedness, viewAngle, videoDuration: rawDuration, analysisWindow });
+      const smoothedFrames = smoothPosesAcrossFrames(frames);
+      const result = SwingGradeEngine.analyzeSwing(smoothedFrames, { handedness, viewAngle, videoDuration: rawDuration, analysisWindow });
       result.analysisWindow = analysisWindow;
       setAnalysis(result);
       syncPracticePlanFromAnalysis(result);
